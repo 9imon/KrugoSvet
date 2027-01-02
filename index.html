@@ -324,6 +324,7 @@ function versionHtml(key) {
   if (Object.prototype.hasOwnProperty.call(_decodedCache, key)) return _decodedCache[key];
 
   const b64 = key === 'fast' ? window.KS_EMBED_FAST : window.KS_EMBED_REAL;
+  if (!b64) throw new Error('KS payload already released: ' + key);
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -754,16 +755,43 @@ function launch(key) {
         return u1 <= u2;
       }
 
-      // 10.1. Игроки: отсекаем всех за пределами экрана ДО кластеризации (fast + real)
+      // 12.5. Цельные линии на любом зуме: тянем в кластеры второй конец связи
+      //       видимого игрока (заменяет старый пункт 10.1)
       if (typeof win.buildScreenClusters === 'function') {
         var origBuildClusters = win.buildScreenClusters;
         win.buildScreenClusters = function (rawCoords) {
           var visibleCoords = new Map();
+          var visibleIds = new Set();
           rawCoords.forEach(function (pt, id) {
             if (pt && isPointInView(pt[0], pt[1], 140)) {
               visibleCoords.set(id, pt);
+              visibleIds.add(id);
             }
           });
+          var allUsers = peek(win, 'users');
+          if (Array.isArray(allUsers)) {
+            var usersById = {};
+            for (var i = 0; i < allUsers.length; i++) {
+              var uu = allUsers[i];
+              if (uu) usersById[String(uu.id)] = uu;
+            }
+            for (var i = 0; i < allUsers.length; i++) {
+              var u = allUsers[i];
+              if (!u || u.blocked || !Array.isArray(u.links)) continue;
+              var uIn = visibleIds.has(u.id);
+              for (var j = 0; j < u.links.length; j++) {
+                var toId = u.links[j].to;
+                if (toId == null) continue;
+                var tgt = usersById[String(toId)];
+                if (tgt && tgt.blocked) continue;
+                if (uIn && rawCoords.has(toId)) {
+                  visibleCoords.set(toId, rawCoords.get(toId));
+                } else if (visibleIds.has(toId) && rawCoords.has(u.id)) {
+                  visibleCoords.set(u.id, rawCoords.get(u.id));
+                }
+              }
+            }
+          }
           return origBuildClusters.call(this, visibleCoords);
         };
       }
@@ -980,6 +1008,214 @@ function launch(key) {
           });
         }
       }
+
+
+      // =====================================================================
+      // 12. СЕРВЕРНОЕ И ЛОКАЛЬНОЕ ХРАНЕНИЕ ЧУЖИХ ЛИНИЙ (ks_public_links)
+      // =====================================================================
+      var LINKS_CACHE_KEY = 'ks_' + ver + '_public_links_cache_v1';
+      var MAX_LINK_AGE_MS = 60 * 24 * 60 * 60 * 1000; // 60 дней
+      var linksSb = null;
+
+      function getLinksSb() {
+        if (linksSb) return linksSb;
+        // Конфиг задан в payload'ах глобально: window.__sbUrl / window.__sbAnonKey
+        if (win.supabase && typeof win.supabase.createClient === 'function' && win.__sbUrl && win.__sbAnonKey) {
+          try { linksSb = win.supabase.createClient(win.__sbUrl, win.__sbAnonKey); } catch (e) {}
+        }
+        return linksSb;
+      }
+
+      // 12.1. Восстановление чужих линий из компактного кэша или ответа сервера
+      function ingestPublicLinks(rows) {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        var allUsers = peek(win, 'users');
+        if (!Array.isArray(allUsers)) return;
+        var now = Date.now();
+        var added = false;
+
+        function ensureNode(id, name, lat, lon) {
+          var sid = String(id);
+          var u = allUsers.find(function (x) { return x && String(x.id) === sid; });
+          if (!u && isFinite(lat) && isFinite(lon)) {
+            u = {
+              id: sid,
+              name: String(name || 'Игрок').replace(/[<>]/g, ''),
+              gender: '',
+              interests: 'реальный игрок',
+              photo: '🌐',
+              city: '',
+              lat: Number(lat),
+              lon: Number(lon),
+              isMe: false,
+              isSeed: false,
+              isRemote: true,
+              createdAt: now,
+              links: [],
+              blocked: false
+            };
+            allUsers.push(u);
+            added = true;
+          }
+          return u;
+        }
+
+        for (var i = 0; i < rows.length; i++) {
+          var r = rows[i];
+          if (!r || !r.from_id || !r.to_id) continue;
+          var ts = r.updated_at ? Date.parse(r.updated_at) : (Number(r.ts) || now);
+          if (!isFinite(ts) || (now - ts) > MAX_LINK_AGE_MS) continue;
+
+          var uFrom = ensureNode(r.from_id, r.from_name, r.from_lat, r.from_lon);
+          var uTo = ensureNode(r.to_id, r.to_name, r.to_lat, r.to_lon);
+          if (!uFrom || !uTo || uFrom.blocked || uTo.blocked) continue;
+
+          if (!Array.isArray(uFrom.links)) uFrom.links = [];
+          var ex = uFrom.links.find(function (l) { return l && String(l.to) === String(uTo.id); });
+          if (ex) {
+            if (ts > (ex.createdAt || 0)) {
+              ex.createdAt = ts;
+              if (r.mode_key) ex.modeKey = r.mode_key;
+            }
+          } else {
+            uFrom.links.push({
+              to: uTo.id,
+              createdAt: ts,
+              isReply: false,
+              note: '',
+              modeKey: r.mode_key || 'plane'
+            });
+            added = true;
+          }
+        }
+
+        if (added) {
+          if (typeof win.repelUsers === 'function') win.repelUsers();
+          if (typeof win.requestDraw === 'function') win.requestDraw();
+        }
+      }
+
+      // 12.2. Чтение и запись компактного кэша в localStorage (до 400 свежих линий)
+      function loadLinksCache() {
+        try {
+          var raw = win.localStorage.getItem(LINKS_CACHE_KEY);
+          if (!raw) return;
+          var arr = JSON.parse(raw);
+          if (Array.isArray(arr)) ingestPublicLinks(arr);
+        } catch (e) {}
+      }
+
+      function saveLinksCache(rows) {
+        try {
+          var now = Date.now();
+          var fresh = rows.filter(function (r) {
+            var ts = r.updated_at ? Date.parse(r.updated_at) : (Number(r.ts) || 0);
+            return isFinite(ts) && (now - ts) <= MAX_LINK_AGE_MS;
+          }).slice(0, 400);
+          win.localStorage.setItem(LINKS_CACHE_KEY, JSON.stringify(fresh));
+        } catch (e) {}
+      }
+
+      // 12.3. Загрузка актуальных линий из Supabase
+      function fetchPublicLinksFromServer() {
+        var client = getLinksSb();
+        if (!client) return;
+        var cutoffIso = new Date(Date.now() - MAX_LINK_AGE_MS).toISOString();
+        client.from('ks_public_links')
+          .select('from_id,to_id,from_name,to_name,from_lat,from_lon,to_lat,to_lon,mode_key,updated_at')
+          .eq('version', ver)
+          .gte('updated_at', cutoffIso)
+          .order('updated_at', { ascending: false })
+          .limit(400)
+          .then(function (res) {
+            if (res && !res.error && Array.isArray(res.data)) {
+              ingestPublicLinks(res.data);
+              saveLinksCache(res.data);
+            }
+          })
+          .catch(function () {});
+      }
+
+      // 12.4. Запись/обновление линии на сервере при отправке письма (upsert)
+      if (typeof win.sendMessage === 'function' && !win.__ksPublicLinksSendBound) {
+        win.__ksPublicLinksSendBound = true;
+        var origSendForLinks = win.sendMessage;
+        win.sendMessage = function () {
+          var meBefore = peek(win, 'me');
+          var targetBefore = peek(win, 'chatUser');
+          var selEl = doc.getElementById('chat-transport');
+          var modeVal = selEl ? selEl.value : 'plane';
+
+          var ret = origSendForLinks.apply(this, arguments);
+
+          try {
+            var client = getLinksSb();
+            if (client && meBefore && targetBefore) {
+              var row = {
+                version: ver,
+                from_id: String(meBefore.id),
+                to_id: String(targetBefore.id),
+                from_name: String(meBefore.name || '').slice(0, 40),
+                to_name: String(targetBefore.name || '').slice(0, 40),
+                from_lat: Number(meBefore.lat),
+                from_lon: Number(meBefore.lon),
+                to_lat: Number(targetBefore.lat),
+                to_lon: Number(targetBefore.lon),
+                mode_key: String(modeVal || 'plane'),
+                updated_at: new Date().toISOString()
+              };
+              client.from('ks_public_links').upsert(row, { onConflict: 'version,from_id,to_id' }).then(function () {}).catch(function () {});
+            }
+          } catch (e) {}
+
+          return ret;
+        };
+        // Перепривязка кнопки отправки: onclick держит ссылку на функцию,
+        // захваченную в момент присвоения. Скрипты версий и hookActions
+        // (тик ~800 мс) присваивают onclick раньше/позже нашей обёртки —
+        // без перепривязки клик по кнопке мог бы миновать upsert.
+        var sendBtnFix = doc.getElementById('chat-send');
+        if (sendBtnFix) sendBtnFix.onclick = win.sendMessage;
+      }
+            // 12.4. Запись/обновление линии на сервере при создании/обновлении связи (upsert)
+      if (typeof win.createLink === 'function' && !win.__ksPublicLinksCreateBound) {
+      win.__ksPublicLinksCreateBound = true;
+      var prevCreateLinkForPublic = win.createLink;
+      win.createLink = function (from, to, note, modeKey, ts) {
+      var res = prevCreateLinkForPublic.apply(this, arguments);
+      try {
+      var meNow = peek(win, 'me');
+      if (!ts && meNow && from && to && String(from.id) === String(meNow.id) && !to.isSeed) {
+      var client = getLinksSb();
+      if (client) {
+      var row = {
+      version: ver,
+      from_id: String(from.id),
+      to_id: String(to.id),
+      from_name: String(from.name || '').slice(0, 40),
+      to_name: String(to.name || '').slice(0, 40),
+      from_lat: Number(from.lat),
+      from_lon: Number(from.lon),
+      to_lat: Number(to.lat),
+      to_lon: Number(to.lon),
+      mode_key: String(modeKey || 'plane'),
+      updated_at: new Date().toISOString()
+      };
+      client.from('ks_public_links').upsert(row, { onConflict: 'version,from_id,to_id' })
+      .then(function () {})
+      .catch(function () {});
+      }
+      }
+      } catch (e) {}
+      return res;
+      };
+      }
+// Мгновенно поднимаем кэш и запрашиваем свежие данные с сервера
+      loadLinksCache();
+      win.setTimeout(fetchPublicLinksFromServer, 1200);
+      win.setInterval(function () {
+        if (!doc.hidden) fetchPublicLinksFromServer();
+      }, 60000);
     } catch (e) {
       console.warn('[runtime-fixes] Ошибка применения патча:', e);
     }
